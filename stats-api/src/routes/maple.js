@@ -313,10 +313,10 @@ function buildProfileBundle(basic = {}, beauty = {}, requestedWorld = "") {
   };
 }
 
+const openIdProfileOcids = new WeakMap();
 mapleRouter.use("/open-id", createNexonOpenIdRouter(async (character) => {
   const paths = getMaplePaths();
-  const identity = await callMapleApi(paths.id, { character_name: character.characterName });
-  const ocid = readNestedText(identity, ["ocid"]);
+  const { ocid } = await resolveMapleOcid(character.characterName, (query) => callMapleApi(paths.id, query));
   if (!ocid) throw new Error("Character identifier was not returned.");
   const [basic, beauty] = await Promise.all([
     callMapleApi(paths.basic, { ocid }),
@@ -325,8 +325,13 @@ mapleRouter.use("/open-id", createNexonOpenIdRouter(async (character) => {
   const actualWorld = readNestedText(basic, ["world_name"]);
   if (actualWorld && actualWorld !== character.worldName) throw new Error("Character world has changed.");
   const profile = buildProfileBundle(basic, beauty, character.worldName);
+  openIdProfileOcids.set(character, ocid);
   delete profile.ocid;
   return profile;
+}, (kind, req, res, character, sessionKey) => {
+  const ocid = openIdProfileOcids.get(character);
+  if (!ocid) return res.status(409).json({ ok: false, code: "profileRequired" });
+  return serveCoodi(kind, req, res, character.characterName, sessionKey, ocid);
 }));
 
 mapleRouter.get("/ping", (_req, res) => {
@@ -338,8 +343,8 @@ const PROFILE_CACHE_TTL_MS = 45 * 1000;
 const OCID_CACHE_TTL_MS = 15 * 60 * 1000;
 const profileCache = new Map();
 const ocidCache = new Map();
-const coodiEquipmentCache = new Map();
-const coodiEquipmentRequests = new Map();
+const coodiCache = new Map();
+const coodiRequests = new Map();
 const CASH_EQUIPMENT_GROUPS = [
   "cash_item_equipment_base",
   "cash_item_equipment_preset_1",
@@ -349,6 +354,7 @@ const CASH_EQUIPMENT_GROUPS = [
   "additional_cash_item_equipment_preset_1",
   "additional_cash_item_equipment_preset_2",
   "additional_cash_item_equipment_preset_3",
+  "world_share_master_label_base",
 ];
 
 function readMemoryCache(cache, key) {
@@ -416,39 +422,79 @@ function normalizeCoodiEquipment(payload, requestedDate) {
     snapshotDate,
     lookMode: readNestedText(payload, ["character_look_mode"]) || null,
     presetNo: Number.isInteger(payload?.preset_no) ? payload.preset_no : null,
+    worldShareActive: readNestedText(payload, ["world_share_master_label_activate_flag"]) === "1",
     groups,
   };
 }
 
-async function loadCoodiEquipment(ocid, date) {
-  const key = JSON.stringify([ocid, date ?? null]);
-  const cached = readMemoryCache(coodiEquipmentCache, key);
+function readCoodiSnapshot(cacheKey, ttlMs, load) {
+  const key = JSON.stringify(cacheKey);
+  const cached = readMemoryCache(coodiCache, key);
   if (cached) return cached;
-  const pending = coodiEquipmentRequests.get(key);
+  const pending = coodiRequests.get(key);
   if (pending) return pending;
 
-  const request = callMapleApi(getMaplePaths().cashEquipment, { ocid, date })
+  const request = load()
     .then((payload) => {
-      const snapshot = normalizeCoodiEquipment(payload, date);
-      if (snapshot) {
-        const ttlMs = date ? 10 * 60 * 1000 : PROFILE_CACHE_TTL_MS;
-        writeMemoryCache(coodiEquipmentCache, key, snapshot, ttlMs, 200);
-      }
-      return snapshot;
+      if (payload) writeMemoryCache(coodiCache, key, payload, ttlMs, 400);
+      return payload;
     })
-    .finally(() => coodiEquipmentRequests.delete(key));
-  coodiEquipmentRequests.set(key, request);
+    .finally(() => coodiRequests.delete(key));
+  coodiRequests.set(key, request);
   return request;
 }
 
-mapleRouter.get("/coodi-equipment", async (req, res) => {
-  res.set("Cache-Control", "no-store");
-  const characterName = typeof req.query.characterName === "string" ? req.query.characterName.trim() : "";
+async function loadCoodiData(kind, ocid, date, scope) {
+  const paths = getMaplePaths();
+  const query = { ocid, date };
+  const ttl = date ? 10 * 60 * 1000 : PROFILE_CACHE_TTL_MS;
+  const cacheKey = [scope, ocid, date ?? null];
+  if (kind === "equipment") {
+    return readCoodiSnapshot([...cacheKey, "equipment"], ttl, async () =>
+      normalizeCoodiEquipment(await callMapleApi(paths.cashEquipment, query), date)
+    );
+  }
+
+  const basic = await readCoodiSnapshot([...cacheKey, "basic"], ttl, async () => {
+    const payload = await callMapleApi(paths.basic, query);
+    if (readNestedText(payload, ["date"]).slice(0, 10) === date && readNestedText(payload, ["character_image"])) return payload;
+    return null;
+  });
+  if (!basic) return null;
+  const preview = { ok: true, snapshotDate: date, characterImage: readNestedText(basic, ["character_image"]) };
+  if (kind === "preview") return preview;
+
+  const [beauty, equipment] = await Promise.all([
+    readCoodiSnapshot([...cacheKey, "beauty"], ttl, async () => {
+      const payload = await callMapleApi(paths.beauty, query);
+      if (readNestedText(payload, ["date"]).slice(0, 10) !== date) return null;
+      if (!readNestedObject(payload, ["character_hair", "character_face", "additional_character_hair", "additional_character_face"])) return null;
+      return payload;
+    }),
+    loadCoodiData("equipment", ocid, date, scope),
+  ]);
+  if (!beauty || !equipment || equipment.snapshotDate?.slice(0, 10) !== date) return null;
+  const job = readNestedText(basic, ["character_class"]);
+  const dressUp = job === "엔젤릭버스터" && equipment.lookMode === "1";
+  const readLook = (prefix = "") => ({
+    hair: parseAppearanceInfo({ character_hair: beauty[prefix + "character_hair"] }, "hair"),
+    face: parseAppearanceInfo({ character_face: beauty[prefix + "character_face"] }, "face"),
+  });
+  const normal = readLook();
+  const additional = readLook("additional_");
+  const { hair, face } = dressUp ? additional : normal;
+  if (!hair.name && !face.name) return null;
+  const zeroAppearanceSources = /제로/.test(job) ? { alpha: normal, beta: additional } : null;
+  const characterGender = readNestedText(beauty, ["character_gender"]) || readNestedText(basic, ["character_gender"]);
+  return { ...preview, hair, face, characterGender, zeroAppearanceSources, equipment };
+}
+
+async function serveCoodi(kind, req, res, characterName, scope, sessionOcid) {
   const { date } = req.query;
   if (!characterName) {
     return res.status(400).json({ ok: false, code: "invalidCharacter", message: "characterName is required." });
   }
-  if (date !== undefined && !isRecentCoodiDate(date)) {
+  if ((date !== undefined || kind !== "equipment") && !isRecentCoodiDate(date)) {
     return res.status(400).json({
       ok: false,
       code: "invalidDate",
@@ -458,11 +504,14 @@ mapleRouter.get("/coodi-equipment", async (req, res) => {
 
   try {
     const { id } = getMaplePaths();
-    const { ocid } = await resolveMapleOcid(characterName, (query) => callMapleApi(id, query));
+    const ocid = sessionOcid || (await resolveMapleOcid(characterName, (query) => callMapleApi(id, query))).ocid;
     if (!ocid) return res.status(404).json({ ok: false, code: "characterNotFound" });
 
-    const snapshot = await loadCoodiEquipment(ocid, date);
-    if (!snapshot) return res.status(502).json({ ok: false, code: "invalidPayload" });
+    const snapshot = await loadCoodiData(kind, ocid, date, scope);
+    if (!snapshot) {
+      const code = kind === "equipment" ? "invalidPayload" : "noSnapshot";
+      return res.status(kind === "equipment" ? 502 : 404).json({ ok: false, code });
+    }
     return res.json(snapshot);
   } catch (error) {
     const upstreamCode = error.details?.error?.name;
@@ -471,7 +520,15 @@ mapleRouter.get("/coodi-equipment", async (req, res) => {
     if (error.statusCode === 504) return res.status(504).json({ ok: false, code: "timeout" });
     return res.status(502).json({ ok: false, code: "unavailable" });
   }
-});
+}
+
+for (const kind of ["equipment", "preview", "detail"]) {
+  mapleRouter.get("/coodi-" + kind, (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const { characterName } = req.query;
+    return serveCoodi(kind, req, res, typeof characterName === "string" ? characterName.trim() : "", "public");
+  });
+}
 
 mapleRouter.get("/profile-bundle", async (req, res, next) => {
   const started = performance.now();

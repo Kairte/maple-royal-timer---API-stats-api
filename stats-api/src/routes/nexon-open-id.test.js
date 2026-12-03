@@ -59,6 +59,9 @@ test("Nexon Open ID login, character selection, and logout through the Maple rou
       return Response.json({ character_name: "QA 캐릭터", world_name: "루나", ocid: "ordinary-private" });
     }
     if (url.pathname.endsWith("/character/beauty-equipment")) return Response.json({});
+    if (url.pathname.endsWith("/character/cashitem-equipment")) return Response.json({
+      cash_item_equipment_base: [], preset_no: 0
+    });
     throw new Error("Unexpected mock API path");
   });
 
@@ -91,10 +94,18 @@ test("Nexon Open ID login, character selection, and logout through the Maple rou
   ] });
   assert.equal((await request("/profile?index=0")).status, 401);
   assert.equal((await request("/profile?index=1", { headers })).status, 400);
+  assert.equal((await request("/coodi-equipment?index=0")).status, 401);
+  assert.equal((await request("/coodi-equipment?index=1", { headers })).status, 400);
+  assert.equal((await request("/coodi-equipment?index=0", { headers })).status, 409);
   const profile = await (await request("/profile?index=0", { headers })).json();
   assert.equal(profile.characterName, "QA 캐릭터");
   assert.equal("ocid" in profile, false);
+  const equipment = await request("/coodi-equipment?index=0", { headers });
+  assert.equal(equipment.status, 200);
+  assert.equal(equipment.headers.get("cache-control"), "private, no-store");
+  assert.equal((await equipment.json()).ok, true);
   assert.equal((await request("/logout", { method: "POST", headers: { ...headers, origin: "https://other.example.test" } })).status, 403);
   assert.equal((await request("/logout", { method: "POST", headers: { ...headers, origin: site } })).status, 204);
   assert.equal((await request("/profile?index=0", { headers })).status, 401);
+  assert.equal((await request("/coodi-equipment?index=0", { headers })).status, 401);
 });

@@ -46,7 +46,7 @@ function storeEntry(entries, key, entry) {
   entries.set(key, entry);
 }
 
-export function createNexonOpenIdRouter(loadProfile) {
+export function createNexonOpenIdRouter(loadProfile, serveCoodi) {
   const router = Router();
   const pending = new Map();
   const sessions = new Map();
@@ -131,18 +131,33 @@ export function createNexonOpenIdRouter(loadProfile) {
     });
   });
 
-  router.get("/profile", async (req, res) => {
-    const session = getConfiguration() && getEntry(sessions, readCookie(req, SESSION_COOKIE));
-    if (!session) return res.status(401).json({ ok: false, message: "넥슨ID로 다시 로그인해 주세요." });
-    const { index } = req.query;
-    const character = typeof index === "string" && /^(0|[1-9]\d*)$/.test(index) ? session.characters[Number(index)] : null;
-    if (!character) return res.status(400).json({ ok: false, message: "내 캐릭터를 선택해 주세요." });
+  function withSessionCharacter(handler) {
+    return (req, res) => {
+      const sessionKey = readCookie(req, SESSION_COOKIE);
+      const session = getConfiguration() && getEntry(sessions, sessionKey);
+      if (!session) return res.status(401).json({ ok: false, message: "넥슨ID로 다시 로그인해 주세요." });
+      const { index } = req.query;
+      const character = typeof index === "string" && /^(0|[1-9]\d*)$/.test(index) ? session.characters[Number(index)] : null;
+      if (!character) return res.status(400).json({ ok: false, message: "내 캐릭터를 선택해 주세요." });
+      return handler(req, res, character, sessionKey);
+    };
+  }
+
+  router.get("/profile", withSessionCharacter(async (_req, res, character) => {
     try {
       return res.json(await loadProfile(character));
     } catch {
       return res.status(502).json({ ok: false, message: "캐릭터 프로필을 불러오지 못했습니다. 다시 시도해 주세요." });
     }
-  });
+  }));
+
+  if (serveCoodi) {
+    for (const kind of ["equipment", "preview", "detail"]) {
+      router.get("/coodi-" + kind, withSessionCharacter((req, res, character, sessionKey) =>
+        serveCoodi(kind, req, res, character, sessionKey)
+      ));
+    }
+  }
 
   router.post("/logout", (req, res) => {
     const config = getConfiguration();
