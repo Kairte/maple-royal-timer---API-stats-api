@@ -32,6 +32,7 @@ function getMaplePaths() {
     id: normalizeApiPath(process.env.NEXON_MAPLE_ID_PATH || "/id"),
     basic: normalizeApiPath(process.env.NEXON_MAPLE_BASIC_PATH || "/character/basic"),
     beauty: normalizeApiPath(process.env.NEXON_MAPLE_BEAUTY_PATH || "/character/beauty-equipment"),
+    cashEquipment: normalizeApiPath(process.env.NEXON_MAPLE_CASH_EQUIPMENT_PATH || "/character/cashitem-equipment"),
   };
 }
 
@@ -337,6 +338,18 @@ const PROFILE_CACHE_TTL_MS = 45 * 1000;
 const OCID_CACHE_TTL_MS = 15 * 60 * 1000;
 const profileCache = new Map();
 const ocidCache = new Map();
+const coodiEquipmentCache = new Map();
+const coodiEquipmentRequests = new Map();
+const CASH_EQUIPMENT_GROUPS = [
+  "cash_item_equipment_base",
+  "cash_item_equipment_preset_1",
+  "cash_item_equipment_preset_2",
+  "cash_item_equipment_preset_3",
+  "additional_cash_item_equipment_base",
+  "additional_cash_item_equipment_preset_1",
+  "additional_cash_item_equipment_preset_2",
+  "additional_cash_item_equipment_preset_3",
+];
 
 function readMemoryCache(cache, key) {
   const entry = cache.get(key);
@@ -353,6 +366,112 @@ function writeMemoryCache(cache, key, value, ttlMs, maxEntries) {
   cache.set(key, { value, expiresAt: Date.now() + ttlMs });
   while (cache.size > maxEntries) cache.delete(cache.keys().next().value);
 }
+
+async function resolveMapleOcid(characterName, loadIdentity) {
+  const key = characterName.toLocaleLowerCase();
+  const cached = readMemoryCache(ocidCache, key);
+  if (cached) return { ocid: cached, cacheState: "HIT" };
+
+  const idPayload = await loadIdentity({ character_name: characterName });
+  const ocid = readNestedText(idPayload, ["ocid"]);
+  if (ocid) writeMemoryCache(ocidCache, key, ocid, OCID_CACHE_TTL_MS, 1000);
+  return { ocid, idPayload, cacheState: "MISS" };
+}
+
+function isRecentCoodiDate(date) {
+  if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const requestedDay = Date.parse(date);
+  if (!Number.isFinite(requestedDay) || new Date(requestedDay).toISOString().slice(0, 10) !== date) {
+    return false;
+  }
+
+  const dayMs = 86_400_000;
+  const kstDay = Math.floor((Date.now() + 9 * 3_600_000) / dayMs) * dayMs;
+  const age = kstDay - requestedDay;
+  return age >= dayMs && age <= 9 * dayMs;
+}
+
+function normalizeCoodiEquipment(payload, requestedDate) {
+  const snapshotDate = readNestedText(payload, ["date"]) || null;
+  if (snapshotDate && requestedDate && snapshotDate.slice(0, 10) !== requestedDate) return null;
+
+  // Keep base and preset groups separate until the active equipment rules are verified.
+  const groups = {};
+  for (const key of CASH_EQUIPMENT_GROUPS) {
+    const items = payload?.[key];
+    if (!Array.isArray(items)) continue;
+    groups[key] = items.filter((item) => readNestedText(item, ["cash_item_name"])).map((item) => ({
+      part: readNestedText(item, ["cash_item_equipment_part"]),
+      slot: readNestedText(item, ["cash_item_equipment_slot"]),
+      name: readNestedText(item, ["cash_item_name"]),
+      label: readNestedText(item, ["cash_item_label"]),
+      gender: readNestedText(item, ["item_gender"]),
+    }));
+  }
+  if (!Object.keys(groups).length) return null;
+
+  return {
+    ok: true,
+    requestedDate: requestedDate ?? null,
+    snapshotDate,
+    lookMode: readNestedText(payload, ["character_look_mode"]) || null,
+    presetNo: Number.isInteger(payload?.preset_no) ? payload.preset_no : null,
+    groups,
+  };
+}
+
+async function loadCoodiEquipment(ocid, date) {
+  const key = JSON.stringify([ocid, date ?? null]);
+  const cached = readMemoryCache(coodiEquipmentCache, key);
+  if (cached) return cached;
+  const pending = coodiEquipmentRequests.get(key);
+  if (pending) return pending;
+
+  const request = callMapleApi(getMaplePaths().cashEquipment, { ocid, date })
+    .then((payload) => {
+      const snapshot = normalizeCoodiEquipment(payload, date);
+      if (snapshot) {
+        const ttlMs = date ? 10 * 60 * 1000 : PROFILE_CACHE_TTL_MS;
+        writeMemoryCache(coodiEquipmentCache, key, snapshot, ttlMs, 200);
+      }
+      return snapshot;
+    })
+    .finally(() => coodiEquipmentRequests.delete(key));
+  coodiEquipmentRequests.set(key, request);
+  return request;
+}
+
+mapleRouter.get("/coodi-equipment", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const characterName = typeof req.query.characterName === "string" ? req.query.characterName.trim() : "";
+  const { date } = req.query;
+  if (!characterName) {
+    return res.status(400).json({ ok: false, code: "invalidCharacter", message: "characterName is required." });
+  }
+  if (date !== undefined && !isRecentCoodiDate(date)) {
+    return res.status(400).json({
+      ok: false,
+      code: "invalidDate",
+      message: "Use a YYYY-MM-DD date from the previous nine days in KST, or omit date for the latest equipment.",
+    });
+  }
+
+  try {
+    const { id } = getMaplePaths();
+    const { ocid } = await resolveMapleOcid(characterName, (query) => callMapleApi(id, query));
+    if (!ocid) return res.status(404).json({ ok: false, code: "characterNotFound" });
+
+    const snapshot = await loadCoodiEquipment(ocid, date);
+    if (!snapshot) return res.status(502).json({ ok: false, code: "invalidPayload" });
+    return res.json(snapshot);
+  } catch (error) {
+    const upstreamCode = error.details?.error?.name;
+    if (upstreamCode === "OPENAPI00009") return res.status(503).json({ ok: false, code: "dataPending" });
+    if (error.statusCode === 429) return res.status(429).json({ ok: false, code: "rateLimited" });
+    if (error.statusCode === 504) return res.status(504).json({ ok: false, code: "timeout" });
+    return res.status(502).json({ ok: false, code: "unavailable" });
+  }
+});
 
 mapleRouter.get("/profile-bundle", async (req, res, next) => {
   const started = performance.now();
@@ -399,16 +518,11 @@ mapleRouter.get("/profile-bundle", async (req, res, next) => {
       return res.json(cachedProfile);
     }
 
-    let ocid = readMemoryCache(ocidCache, characterKey);
-    let idPayload;
-    if (ocid) {
-      ocidCacheState = "HIT";
-    } else {
+    const { ocid, idPayload, cacheState } = await resolveMapleOcid(characterName, (query) => {
       ocidCacheState = "MISS";
-      idPayload = await timedCall("id", paths.id, { character_name: characterName });
-      ocid = readNestedText(idPayload, ["ocid"]);
-      if (ocid) writeMemoryCache(ocidCache, characterKey, ocid, OCID_CACHE_TTL_MS, 1000);
-    }
+      return timedCall("id", paths.id, query);
+    });
+    ocidCacheState = cacheState;
 
     if (!ocid) {
       setServerTiming();

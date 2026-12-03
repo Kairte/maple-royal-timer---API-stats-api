@@ -9,6 +9,12 @@ function toPercent(value) {
   return Math.round(Number(value || 0) * 10) / 10;
 }
 
+function rankingLimit(value, fallback, maximum) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed === 0) return fallback;
+  return Math.min(Math.max(Math.floor(parsed), 1), maximum);
+}
+
 statsRouter.get("/boardgames", async (req, res, next) => {
   try {
     const requestedDays = Number.parseInt(req.query.days, 10);
@@ -168,7 +174,7 @@ statsRouter.get("/rankings", async (req, res, next) => {
   try {
     const category = String(req.query.category || "").toLowerCase();
     const type = String(req.query.type || "awards").toLowerCase();
-    const limit = Math.min(Number(req.query.limit) || 30, 100);
+    const limit = rankingLimit(req.query.limit, 30, 100);
 
     if (!category) {
       return res.status(400).json({ ok: false, message: "category is required." });
@@ -201,7 +207,7 @@ statsRouter.get("/dashboard-rankings", async (req, res, next) => {
   try {
     const category = String(req.query.category || "").toLowerCase();
     const view = String(req.query.view || "awards").toLowerCase();
-    const limit = Math.min(Number(req.query.limit) || 10, 50);
+    const limit = rankingLimit(req.query.limit, 10, 50);
 
     if (!category) {
       return res.status(400).json({ ok: false, message: "category is required." });
