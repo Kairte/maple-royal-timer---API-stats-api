@@ -39,6 +39,7 @@ app.get("/", (_req, res) => {
       awardsEvents: "/api/awards-events",
       boardgameEvents: "/api/boardgame-events",
       boardgameStats: "/api/stats/boardgames",
+      siteVisits: "/api/stats/site-visits",
       dashboardRankings: "/api/stats/dashboard-rankings",
     },
   });

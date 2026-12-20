@@ -44,6 +44,12 @@ create table if not exists boardgame_play_events (
   created_at timestamptz not null default now()
 );
 
+create table if not exists site_visits (
+  visit_date date not null,
+  session_id text not null,
+  primary key (visit_date, session_id)
+);
+
 create index if not exists idx_items_category on items(category);
 create index if not exists idx_quiz_events_category on quiz_events(quiz_category);
 create index if not exists idx_quiz_events_chosen_item_key on quiz_events(chosen_item_key);

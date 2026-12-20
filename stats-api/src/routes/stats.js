@@ -2,6 +2,7 @@ import { Router } from "express";
 import { pool } from "../db.js";
 import { ensureBoardgameSchema } from "../utils/boardgame-schema.js";
 import { ensureAwardsSchema } from "../utils/awards-schema.js";
+import { requireProductionStatsOrigin } from "../utils/stats-origin.js";
 
 export const statsRouter = Router();
 
@@ -14,6 +15,77 @@ function rankingLimit(value, fallback, maximum) {
   if (!Number.isFinite(parsed) || parsed === 0) return fallback;
   return Math.min(Math.max(Math.floor(parsed), 1), maximum);
 }
+
+let siteVisitSchema;
+
+function ensureSiteVisitSchema() {
+  if (!siteVisitSchema) {
+    siteVisitSchema = pool.query(`
+      create table if not exists site_visits (
+        visit_date date not null,
+        session_id text not null,
+        primary key (visit_date, session_id)
+      );
+    `).catch((error) => {
+      siteVisitSchema = null;
+      throw error;
+    });
+  }
+  return siteVisitSchema;
+}
+
+statsRouter.post("/site-visits", requireProductionStatsOrigin, async (req, res, next) => {
+  const { sessionId } = req.body ?? {};
+  if (typeof sessionId !== "string" || !/^[a-z0-9-]{1,80}$/i.test(sessionId)) {
+    return res.status(400).json({ ok: false, message: "Invalid visit session." });
+  }
+  try {
+    await ensureSiteVisitSchema();
+    const { rows: [{ date }] } = await pool.query(`
+      with today as (select (now() at time zone 'Asia/Seoul')::date as day), recorded as (
+        insert into site_visits (visit_date, session_id)
+        select day, $1 from today
+        on conflict (visit_date, session_id) do nothing
+      )
+      select to_char(day, 'YYYY-MM-DD') as date from today
+    `, [sessionId]);
+    return res.json({ ok: true, date });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+statsRouter.get("/site-visits", async (req, res, next) => {
+  try {
+    const requestedDays = Number.parseInt(req.query.days, 10);
+    const days = Number.isFinite(requestedDays) ? Math.min(365, Math.max(1, requestedDays)) : 30;
+    await ensureSiteVisitSchema();
+    const { rows: [stats] } = await pool.query(`
+      with bounds as (select (now() at time zone 'Asia/Seoul')::date as today),
+      period_visits as (
+        select visit_date, session_id from site_visits, bounds
+        where visit_date between today - ($1::int - 1) and today
+      ),
+      daily_counts as (
+        select visit_date, count(*)::int as count from period_visits group by visit_date
+      )
+      select
+        coalesce((select count from daily_counts where visit_date = today), 0) as "todayVisitors",
+        (select count(distinct session_id)::int from period_visits) as "uniqueVisitors",
+        (select to_char(min(visit_date), 'YYYY-MM-DD') from site_visits) as "trackingStart",
+        (select json_agg(json_build_object(
+          'date', to_char(today - days_ago, 'YYYY-MM-DD'), 'count', coalesce(daily_counts.count, 0)
+        ) order by days_ago desc)
+        from generate_series(0, $1::int - 1) as series(days_ago)
+        left join daily_counts on daily_counts.visit_date = today - days_ago) as daily
+      from bounds
+    `, [days]);
+    res.set("Cache-Control", "no-store");
+    return res.json({ ok: true, days, ...stats, generatedAt: new Date().toISOString() });
+  } catch (error) {
+    return next(error);
+  }
+});
 
 statsRouter.get("/boardgames", async (req, res, next) => {
   try {

@@ -6,6 +6,7 @@ import { statsRouter } from "./stats.js";
 
 test("stats read endpoints handle parameters, response contracts and database failures", async (t) => {
   const app = express();
+  app.use(express.json());
   app.use("/api/stats", statsRouter);
   app.use((error, _req, res, _next) => res.status(500).json({ ok: false, message: error.message }));
   const originalQuery = pool.query;
@@ -29,6 +30,68 @@ test("stats read endpoints handle parameters, response contracts and database fa
     const response = await fetch(base + path, { signal: AbortSignal.timeout(5000) });
     return { status: response.status, body: await response.json() };
   };
+
+  await t.test("site visits validate production and write at most one row per Korean date and session", async () => {
+    calls = [];
+    let day = "2026-12-20";
+    const recorded = new Set();
+    respond = (sql, params) => {
+      if (sql.includes("create table")) {
+        assert.match(sql, /primary key \(visit_date, session_id\)/);
+        return {rows: []};
+      }
+      assert.match(sql, /Asia\/Seoul/);
+      assert.match(sql, /on conflict \(visit_date, session_id\) do nothing/);
+      assert.match(sql, /select day, \$1/);
+      recorded.add(day + ":" + params[0]);
+      return {rows: [{date: day}]};
+    };
+    const post = (origin, payload) => fetch(base + "/site-visits", {
+      method: "POST", signal: AbortSignal.timeout(5000),
+      headers: {origin, "content-type": "application/json"}, body: JSON.stringify(payload)
+    });
+    const live = "https://mapleroyaltimer.com";
+    assert.equal((await post("http://localhost:8000", {sessionId: "a"})).status, 202);
+    for (const sessionId of [null, 1, "a/b", "a".repeat(81)]) {
+      assert.equal((await post(live, {sessionId})).status, 400);
+    }
+    assert.equal(calls.length, 0);
+    for (const sessionId of ["browser-a", "browser-a", "browser-b"]) {
+      const response = await post(live, {sessionId});
+      assert.deepEqual(await response.json(), {ok: true, date: day});
+    }
+    assert.equal(recorded.size, 2);
+    day = "2026-12-21";
+    assert.equal((await post(live, {sessionId: "browser-a"})).status, 200);
+    assert.equal(recorded.size, 3);
+    assert.equal(calls.filter(call => call.sql.includes("create table")).length, 1);
+  });
+
+  await t.test("site visit summaries distinguish today's browsers, period uniques and days before collection", async () => {
+    calls = [];
+    respond = sql => {
+      assert.match(sql, /count\(distinct session_id\)/);
+      assert.match(sql, /generate_series/);
+      assert.match(sql, /Asia\/Seoul/);
+      return {rows: [{todayVisitors: 2, uniqueVisitors: 3, trackingStart: "2026-12-19",
+        daily: [{date: "2026-12-19", count: 2}, {date: "2026-12-20", count: 2}]}]};
+    };
+    for (const [query, days] of [["", 30], ["?days=bad", 30], ["?days=0", 1], ["?days=400", 365]]) {
+      const response = await fetch(base + "/site-visits" + query);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      const body = await response.json();
+      assert.equal(body.days, days);
+      assert.equal(body.uniqueVisitors, 3);
+      assert.equal(body.todayVisitors, 2);
+      assert.equal(body.trackingStart, "2026-12-19");
+      assert.equal(body.daily.length, 2);
+      assert.deepEqual(calls.at(-1).params, [days]);
+    }
+    respond = () => ({rows: [{todayVisitors: 0, uniqueVisitors: 0, trackingStart: null, daily: []}]});
+    const empty = await get("/site-visits");
+    assert.equal(empty.body.trackingStart, null);
+    assert.equal(empty.body.todayVisitors, 0);
+  });
 
   await t.test("boardgame periods are bounded and numeric summaries are normalized", async () => {
     respond = sql => {
